@@ -11,7 +11,12 @@ PATH = "/wp-json/mcp/amelia-mcp-server"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 TOOL = {
     "name": "get_slot_occupancy",
-    "description": "Bestätigte Gruppen und Gäste pro vorhandenem Amelia-Termin in Europe/Berlin. Heute bis maximal 89 Tage voraus. Keine Eventbuchungen, keine freien Plätze. Fehlende Termine bedeuten unbekannte Belegung.",
+    "description": (
+        "Bestätigte Gruppen und Gäste pro vorhandenem Amelia-Termin in Europe/Berlin. "
+        "Auch vergangene Termine sind abfragbar. Maximal 90 Tage pro Abfrage. "
+        "Der letzte Tag darf höchstens 89 Tage in der Zukunft liegen. Keine Eventbuchungen, keine "
+        "freien Plätze. Fehlende Termine bedeuten unbekannte Belegung."
+    ),
     "annotations": {
         "readOnlyHint": True,
         "destructiveHint": False,
@@ -23,7 +28,7 @@ TOOL = {
             "start": {
                 "type": "string",
                 "format": "date",
-                "description": "Erster Tag inklusive, Standard heute",
+                "description": "Erster Tag inklusive (JJJJ-MM-TT), auch in der Vergangenheit. Standard heute.",
             },
             "days": {"type": "integer", "minimum": 1, "maximum": 90, "default": 1},
         },
@@ -39,17 +44,15 @@ def window(args):
     raw = args.get("start", today.isoformat())
     start = date.fromisoformat(raw)
     days = args.get("days", 1)
-    if (
-        start.isoformat() != raw
-        or type(days) != int
-        or not 1 <= days <= 90
-        or not 0 <= (start - today).days <= 90 - days
-    ):
+    if start.isoformat() != raw or type(days) != int or not 1 <= days <= 90:
         raise ValueError
-    return start, start + timedelta(days=days)
+    end = start + timedelta(days=days)
+    if end > today + timedelta(days=90):
+        raise ValueError
+    return start, end
 
 
-def appointments():
+def appointments(start, end):
     import boto3
 
     host = os.environ["WP_HOST"]
@@ -101,6 +104,8 @@ def appointments():
         raise RuntimeError
     headers["MCP-Protocol-Version"] = version
     rpc("notifications/initialized", {})
+    # Amelia includes both dates, while window() returns an exclusive end.
+    dates = [start.isoformat(), (end - timedelta(days=1)).isoformat()]
     seen = {}
     total = None
     for page in range(1, 11):
@@ -108,7 +113,7 @@ def appointments():
             "tools/call",
             {
                 "name": "amelia-list-appointments",
-                "arguments": {"limit": 25, "page": page},
+                "arguments": {"dates": dates, "limit": 25, "page": page},
             },
             page + 1,
         )["structuredContent"]
@@ -249,7 +254,7 @@ def handler(event, context):
         result = dict(
             protocolVersion=v if v in VERSIONS else VERSIONS[0],
             capabilities={"tools": {"listChanged": False}},
-            serverInfo={"name": "Kleine Auszeit", "version": "0.1.0"},
+            serverInfo={"name": "Kleine Auszeit", "version": "0.2.0"},
         )
     elif method == "ping":
         result = {}
@@ -259,13 +264,15 @@ def handler(event, context):
         if p.get("name") != TOOL["name"]:
             return error(-32602, "Unknown tool")
         try:
-            interval = window(p.get("arguments", {}))
+            start, end = window(p.get("arguments", {}))
         except (TypeError, ValueError, OverflowError):
             return error(
-                -32602, "Invalid start/days. Use today through today + 89 days."
+                -32602,
+                "Invalid start/days. Use YYYY-MM-DD and 1 to 90 days. "
+                "Past dates are allowed. The last day must be at most 89 days ahead.",
             )
         try:
-            data = summarize(appointments(), *interval)
+            data = summarize(appointments(start, end), start, end)
             result = {
                 "structuredContent": data,
                 "content": [{"type": "text", "text": json.dumps(data)}],

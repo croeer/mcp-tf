@@ -2,6 +2,16 @@
 
 Ein einzelnes Werkzeug für ChatGPT. `get_slot_occupancy(start, days)` zählt je bestätigtem Termin die bestätigten Buchungen und summiert deren Personen. Ein Termin mit zwei bestätigten Buchungen über 9 und 2 Personen ergibt 2 Gruppen und 11 Gäste. Keine Kundennamen, Notizen oder Buchungs-IDs im Ergebnis. Die Lambda erhält die Rohdaten vorübergehend im Speicher.
 
+## Zeitraum abfragen
+
+`start` ist der erste Termintag im Format `JJJJ-MM-TT` (Standard heute in Europe/Berlin). `days` zählt ab diesem Tag einschließlich (Standard 1, maximal 90). Der Start kann beliebig weit zurückliegen. Der letzte Tag darf höchstens 89 Tage in der Zukunft liegen. Ein Zeitraum darf auch gestern, heute und morgen umfassen.
+
+Beispiel für November 2026 mit `{"start": "2026-11-01", "days": 30}` in ChatGPT:
+
+> Wie viele bestätigte Gruppen und Gäste gab es im November 2026 je Malslot? Markiere fehlende Daten als unbekannt.
+
+Maßgeblich sind der Terminbeginn und der aktuell in Amelia gespeicherte Buchungsstatus. Frühere Buchungsstände und die tatsächliche Anwesenheit lassen sich daraus nicht rekonstruieren.
+
 ## Deployment im Kreativcafe-Produktivkonto
 
 Der Terragrunt-Stack liegt im AWS-Repository unter `aws-kreativcafe/eu-central-1/prod/kcka-mcp`. Er verwendet die Kontobeschränkung auf `263750417245`, den verschlüsselten S3-State und die DynamoDB-Sperre aus `root.hcl`. Der State enthält das Cognito-Client-Secret. Die WordPress-Zugangsdaten werden separat als SSM-Parameter eingerichtet.
@@ -83,7 +93,7 @@ curl -i -X POST "$(terragrunt output -raw mcp_url)" -H 'Content-Type: applicatio
 ## Grenzen und Fehlersuche
 
 - Nur Termine, keine Amelia-Events, Zahlungen, Kapazitätsberechnung oder freien Zeiten. Andere Services wie private Feiern erscheinen ebenfalls. Nur genehmigte Termine und Buchungen zählen. Gruppenzahl entspricht Buchungszahl. Keine Aussage über tatsächliche Anwesenheit.
-- Heute bis heute + 89 Tage, Standard ein Tag. WordPress-Zeitzone Europe/Berlin vorausgesetzt. Intern wird Amelias Standardzeitraum komplett gelesen und lokal gefiltert. Maximal zehn Seiten à 25 Termine. Bei Duplikaten, unvollständigen Seiten oder mehr als 250 Terminen schlägt die Abfrage fehl. Keine konsistente Momentaufnahme bei parallelen Buchungen garantiert.
+- WordPress-Zeitzone Europe/Berlin vorausgesetzt. Die Lambda übergibt auf jeder Seite den ersten und letzten Tag einschließlich als `dates` an Amelia und prüft den Terminbeginn zusätzlich lokal. Maximal zehn Seiten à 25 Termine. Bei Duplikaten, unvollständigen Seiten oder mehr als 250 Terminen schlägt die Abfrage fehl. Bei zu vielen Terminen den Zeitraum aufteilen. Keine konsistente Momentaufnahme bei parallelen Buchungen garantiert.
 - ChatGPT zu AWS: zustandsloses Streamable HTTP mit JSON-Antworten. API Gateway prüft JWT und Scope, Lambda zusätzlich Client-ID und Token-Typ. Nur die beiden Discovery-Dokumente sind öffentlich lesbar. GET /mcp ergibt 405. Der Gateway kann bei 401 einen generischen Bearer-Challenge senden. Clients müssen dann die öffentlichen Well-known-Pfade verwenden. Die OAuth-Metadaten an der API verweisen auf Cognitos Authorize- und Token-Endpunkte mit PKCE S256. Der JWT-Issuer bleibt der Cognito-Pool. Die Live-Kompatibilität der Discovery, Callback-URL und Token-Erneuerung mit ChatGPT ist noch offen.
 - AWS zu Amelia: WordPress Application Password über HTTPS, JSON-Antworten wie in der vorliegenden Amelia-Probe. Nur initialize, initialized und der fest verdrahtete Aufruf amelia-list-appointments. Kein generischer Proxy. Die Beschränkung gilt für diesen Endpunkt. Wer das WordPress-Secret lesen kann, hat die Rechte des WordPress-Nutzers.
 - Bei Fehlern zuerst SSM-Parameter, Benutzerrechte, Zeitzone und CloudWatch-Loggruppe /aws/lambda/kleine-auszeit-mcp prüfen. Die Lambda protokolliert nur die Fehlerklasse. Timeout 28 Sekunden. Bei langsamer WordPress-Antwort kann eine Abfrage abbrechen.

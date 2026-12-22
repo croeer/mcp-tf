@@ -1,4 +1,5 @@
 import os, sys, json, unittest
+from datetime import date, timedelta
 from unittest.mock import patch, MagicMock
 import app
 
@@ -16,6 +17,10 @@ row = dict(
         dict(status="approved", persons=2),
     ],
 )
+
+
+def slot(day, **updates):
+    return dict(row, bookingStart=day + " 15:00:00", bookingEnd=day + " 18:00:00", **updates)
 
 
 @patch.dict(
@@ -73,6 +78,35 @@ class Test(unittest.TestCase):
     def test_list(self):
         tools = json.loads(self.call("tools/list")["body"])["result"]["tools"]
         self.assertEqual([x["name"] for x in tools], ["get_slot_occupancy"])
+        self.assertIn("vergangene Termine", tools[0]["description"])
+
+    def test_past_occupancy(self):
+        rows = [slot(day) for day in ("2024-03-01", "2024-02-29", "2024-02-28")]
+        with patch("app.appointments", return_value=rows) as upstream:
+            body = self.call(args={"start": "2024-02-29"})["body"]
+            upstream.assert_called_once_with(date(2024, 2, 29), date(2024, 3, 1))
+        slots = json.loads(body)["result"]["structuredContent"]["slots"]
+        self.assertEqual(
+            [(s["start"], s["groups"], s["persons"]) for s in slots],
+            [("2024-02-29T15:00:00", 2, 11)],
+        )
+
+    def test_window_limits(self):
+        def day(offset):
+            return date.fromisoformat(today) + timedelta(days=offset)
+
+        for offset, days in [(-365, 90), (-1, 3), (0, 90), (89, 1)]:
+            with self.subTest(offset=offset, days=days):
+                args = dict(start=day(offset).isoformat(), days=days)
+                self.assertEqual(app.window(args), (day(offset), day(offset + days)))
+
+        with patch("app.appointments") as upstream:
+            for offset, days in [(-365, 91), (-1, 0), (89, 2), (90, 1)]:
+                with self.subTest(offset=offset, days=days):
+                    args = dict(start=day(offset).isoformat(), days=days)
+                    error = json.loads(self.call(args=args)["body"])["error"]
+                    self.assertEqual(error["code"], -32602)
+            upstream.assert_not_called()
 
     def test_totals(self):
         with patch("app.appointments", return_value=[row, dict(row, status="pending")]):
@@ -101,12 +135,12 @@ class Test(unittest.TestCase):
             r.read.return_value = json.dumps(dict(result=result))
             return r
 
-        def page(i):
+        def page(i, day):
             return response(
                 dict(
                     structuredContent=dict(
                         filteredCount=2,
-                        appointments={today: dict(appointments=[dict(row, id=i)])},
+                        appointments={day: dict(appointments=[slot(day, id=i)])},
                     )
                 )
             )
@@ -115,28 +149,34 @@ class Test(unittest.TestCase):
             "app.http.client.HTTPSConnection"
         ) as conn:
             client = conn.return_value
-            for last in [2, 1]:
+            first = "2024-03-30"
+            for days, last_date, last_id in [(1, first, 2), (3, "2024-04-01", 2), (1, first, 1)]:
+                client.request.reset_mock()
                 client.getresponse.side_effect = [
                     response(dict(protocolVersion=app.VERSIONS[0])),
                     response({}),
-                    page(1),
-                    page(last),
+                    page(1, first),
+                    page(last_id, last_date),
                 ]
-                if last == 1:
-                    with self.assertRaises(RuntimeError):
-                        app.appointments()
+                result = json.loads(self.call(args=dict(start=first, days=days))["body"])["result"]
+                if last_id == 1:
+                    self.assertTrue(result["isError"])
                 else:
-                    self.assertEqual(len(app.appointments()), 2)
+                    slots = result["structuredContent"]["slots"]
+                    self.assertEqual([s["start"][:10] for s in slots], [first, last_date])
                 request = client.request.call_args.args
                 conn.assert_called_with("wordpress.example.test", timeout=4)
                 sdk.client.assert_called_with("ssm")
                 get_parameter.assert_called_with(Name="/test/wordpress", WithDecryption=True)
                 self.assertEqual(request[3]["Authorization"], "Basic dGVzdDp0ZXN0")
                 self.assertEqual(request[3]["Mcp-Session-Id"], "session")
-                self.assertEqual(
-                    json.loads(request[2])["params"],
-                    dict(
-                        name="amelia-list-appointments",
-                        arguments=dict(limit=25, page=2),
-                    ),
-                )
+                requests = client.request.call_args_list[2:]
+                self.assertEqual(len(requests), 2)
+                for number, call in enumerate(requests, 1):
+                    self.assertEqual(
+                        json.loads(call.args[2])["params"],
+                        dict(
+                            name="amelia-list-appointments",
+                            arguments=dict(dates=[first, last_date], limit=25, page=number),
+                        ),
+                    )
