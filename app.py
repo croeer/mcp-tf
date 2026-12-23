@@ -9,14 +9,7 @@ from zoneinfo import ZoneInfo
 
 PATH = "/wp-json/mcp/amelia-mcp-server"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
-TOOL = {
-    "name": "get_slot_occupancy",
-    "description": (
-        "Bestätigte Gruppen und Gäste pro vorhandenem Amelia-Termin in Europe/Berlin. "
-        "Auch vergangene Termine sind abfragbar. Maximal 90 Tage pro Abfrage. "
-        "Der letzte Tag darf höchstens 89 Tage in der Zukunft liegen. Keine Eventbuchungen, keine "
-        "freien Plätze. Fehlende Termine bedeuten unbekannte Belegung."
-    ),
+WINDOW_TOOL = {
     "annotations": {
         "readOnlyHint": True,
         "destructiveHint": False,
@@ -35,6 +28,27 @@ TOOL = {
         "additionalProperties": False,
     },
 }
+SLOT_TOOL = {
+    **WINDOW_TOOL,
+    "name": "get_slot_occupancy",
+    "description": (
+        "Bestätigte Gruppen und Gäste pro vorhandenem Amelia-Termin in Europe/Berlin. "
+        "Auch vergangene Termine sind abfragbar. Maximal 90 Tage pro Abfrage. "
+        "Der letzte Tag darf höchstens 89 Tage in der Zukunft liegen. Keine Eventbuchungen, keine "
+        "freien Plätze. Fehlende Termine bedeuten unbekannte Belegung."
+    ),
+}
+EVENT_TOOL = {
+    **WINDOW_TOOL,
+    "name": "get_event_statistics",
+    "description": (
+        "Sichtbare, nicht abgesagte Amelia-Veranstaltungen und Workshops im Zeitraum "
+        "(Europe/Berlin). Je Event einmal Name, überlappende Termine und belegte Plätze "
+        "(persons, bestätigte und ausstehende Buchungen zusammen, keine Warteliste). "
+        "Keine Aussage zur Anwesenheit. Auch vergangene Veranstaltungen, maximal 90 Tage "
+        "pro Abfrage. Der letzte Tag darf höchstens 89 Tage in der Zukunft liegen."
+    ),
+}
 
 
 def window(args):
@@ -52,7 +66,7 @@ def window(args):
     return start, end
 
 
-def appointments(start, end):
+def amelia_rows(start, end, *, events):
     import boto3
 
     host = os.environ["WP_HOST"]
@@ -112,27 +126,36 @@ def appointments(start, end):
         data = rpc(
             "tools/call",
             {
-                "name": "amelia-list-appointments",
+                "name": "amelia-list-events" if events else "amelia-list-appointments",
                 "arguments": {"dates": dates, "limit": 25, "page": page},
             },
             page + 1,
         )["structuredContent"]
-        if total is None:
-            total = data["filteredCount"]
-        if (
-            type(total) != int
-            or total != data["filteredCount"]
-            or not 0 <= total <= 250
-        ):
+        # For events, countTotal includes events outside the requested window.
+        count = data["count" if events else "filteredCount"]
+        if type(count) != int or not 0 <= count <= 250:
             raise RuntimeError
-        if total == 0 and not data["appointments"]:
-            return []
+        if total is None:
+            total = count
+        elif total != count:
+            raise RuntimeError
+        if events:
+            items = data["events"]
+            if not isinstance(items, list):
+                raise RuntimeError
+        else:
+            groups = data["appointments"]
+            if total == 0 and groups == []:
+                return []
+            items = (
+                item for group in groups.values() for item in group["appointments"]
+            )
         before = len(seen)
-        for group in data["appointments"].values():
-            for item in group["appointments"]:
-                if item["id"] in seen:
-                    raise RuntimeError
-                seen[item["id"]] = item
+        for item in items:
+            key = item["id"]
+            if type(key) != int or key < 1 or key in seen:
+                raise RuntimeError
+            seen[key] = item
         if len(seen) == total:
             return list(seen.values())
         if len(seen) <= before or len(seen) > total:
@@ -165,6 +188,46 @@ def summarize(rows, start, end):
         "timezone": "Europe/Berlin",
         "slots": sorted(slots, key=lambda x: x["start"]),
     }
+
+
+def event_time(value):
+    # Amelia documents minute precision but also returns seconds.
+    fmt = "%Y-%m-%d %H:%M" if len(value) == 16 else "%Y-%m-%d %H:%M:%S"
+    return datetime.strptime(value, fmt)
+
+
+def event_statistics(rows, start, end):
+    lower = datetime.combine(start, datetime.min.time())
+    upper = datetime.combine(end, datetime.min.time())
+    events = []
+    for row in rows:
+        # Amelia may return either the raw event status or its display status.
+        status = row["status"]
+        if status in ("canceled", "rejected") or row.get("show") is False:
+            continue
+        if status not in ("approved", "pending", "open", "closed", "full", "upcoming"):
+            raise ValueError
+        name, persons = row["name"], row["bookedSpots"]
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError
+        if type(persons) != int or persons < 0:
+            raise ValueError
+        if not isinstance(row["periods"], list) or not row["periods"]:
+            raise ValueError
+        periods = []
+        for period in row["periods"]:
+            begin = event_time(period["periodStart"])
+            finish = event_time(period["periodEnd"])
+            if finish <= begin:
+                raise ValueError
+            if begin < upper and finish > lower:
+                periods.append(dict(start=begin.isoformat(), end=finish.isoformat()))
+        if periods:
+            # bookedSpots is for the entire event, even with multiple periods.
+            periods.sort(key=lambda p: p["start"])
+            events.append(dict(name=name, periods=periods, persons=persons))
+    events.sort(key=lambda e: (e["periods"][0]["start"], e["name"]))
+    return {"timezone": "Europe/Berlin", "events": events}
 
 
 def reply(data, status=200, **headers):
@@ -254,14 +317,14 @@ def handler(event, context):
         result = dict(
             protocolVersion=v if v in VERSIONS else VERSIONS[0],
             capabilities={"tools": {"listChanged": False}},
-            serverInfo={"name": "Kleine Auszeit", "version": "0.2.0"},
+            serverInfo={"name": "Kleine Auszeit", "version": "0.3.0"},
         )
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [TOOL]}
+        result = {"tools": [SLOT_TOOL, EVENT_TOOL]}
     elif method == "tools/call":
-        if p.get("name") != TOOL["name"]:
+        if p.get("name") not in (SLOT_TOOL["name"], EVENT_TOOL["name"]):
             return error(-32602, "Unknown tool")
         try:
             start, end = window(p.get("arguments", {}))
@@ -272,7 +335,10 @@ def handler(event, context):
                 "Past dates are allowed. The last day must be at most 89 days ahead.",
             )
         try:
-            data = summarize(appointments(start, end), start, end)
+            events = p["name"] == EVENT_TOOL["name"]
+            rows = amelia_rows(start, end, events=events)
+            summarize_rows = event_statistics if events else summarize
+            data = summarize_rows(rows, start, end)
             result = {
                 "structuredContent": data,
                 "content": [{"type": "text", "text": json.dumps(data)}],
